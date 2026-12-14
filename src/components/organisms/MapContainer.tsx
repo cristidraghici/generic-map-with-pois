@@ -34,12 +34,26 @@ type AutoSpiderfyOnMaxZoomProps = {
   records: CustomRecord[]
 }
 
+// Wait slightly longer than useMap's 100ms bounds debounce so visibleRecords updates
+// settle before spiderfying (avoids spiderfy -> removeLayer unspiderfy -> spiderfy flicker)
+const BOUNDS_SETTLE_MS = 150
+
 const AutoSpiderfyOnMaxZoom = ({
   clusterGroupRef,
   records,
 }: AutoSpiderfyOnMaxZoomProps) => {
   const map = useLeafletMap()
-  const shouldAutoSpiderfyRef = useRef(false)
+  const pendingAutoSpiderfyRef = useRef(false)
+  const isZoomAnimatingRef = useRef(false)
+  const zoomEndTimeRef = useRef<number | null>(null)
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const clearPendingTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current)
+      timerRef.current = null
+    }
+  }, [])
 
   const spiderfyClosestVisibleCluster = useCallback(() => {
     const clusterGroup = clusterGroupRef.current
@@ -73,50 +87,88 @@ const AutoSpiderfyOnMaxZoom = ({
     }
   }, [clusterGroupRef, map])
 
+  const spiderfyOnce = useCallback(() => {
+    clearPendingTimer()
+    pendingAutoSpiderfyRef.current = false
+    spiderfyClosestVisibleCluster()
+  }, [clearPendingTimer, spiderfyClosestVisibleCluster])
+
   useEffect(() => {
     const clusterGroup = clusterGroupRef.current
     if (!clusterGroup) return
 
-    const handleAnimationEnd = () => {
-      if (map.getZoom() >= map.getMaxZoom()) {
-        shouldAutoSpiderfyRef.current = true
-        spiderfyClosestVisibleCluster()
-      } else {
-        shouldAutoSpiderfyRef.current = false
-      }
+    const handleZoomStart = () => {
+      clearPendingTimer()
+      isZoomAnimatingRef.current = true
+      pendingAutoSpiderfyRef.current = false
+      zoomEndTimeRef.current = null
     }
 
     const handleZoomEnd = () => {
+      if (zoomEndTimeRef.current === null) {
+        zoomEndTimeRef.current = Date.now()
+      }
+
       if (map.getZoom() < map.getMaxZoom()) {
-        shouldAutoSpiderfyRef.current = false
+        clearPendingTimer()
+        pendingAutoSpiderfyRef.current = false
+      }
+    }
+
+    const handleAnimationEnd = () => {
+      isZoomAnimatingRef.current = false
+
+      if (map.getZoom() >= map.getMaxZoom()) {
+        if (zoomEndTimeRef.current === null) {
+          zoomEndTimeRef.current = Date.now()
+        }
+
+        pendingAutoSpiderfyRef.current = true
+        const elapsed = Date.now() - zoomEndTimeRef.current
+        const remainingMs = Math.max(0, BOUNDS_SETTLE_MS - elapsed)
+
+        clearPendingTimer()
+        if (remainingMs === 0) {
+          spiderfyOnce()
+        } else {
+          timerRef.current = setTimeout(spiderfyOnce, remainingMs)
+        }
+      } else {
+        clearPendingTimer()
+        pendingAutoSpiderfyRef.current = false
       }
     }
 
     const handleMapClick = () => {
-      shouldAutoSpiderfyRef.current = false
+      clearPendingTimer()
+      pendingAutoSpiderfyRef.current = false
     }
 
     clusterGroup.on('animationend', handleAnimationEnd)
+    map.on('zoomstart', handleZoomStart)
     map.on('zoomend', handleZoomEnd)
     map.on('click', handleMapClick)
 
     return () => {
+      clearPendingTimer()
       clusterGroup.off('animationend', handleAnimationEnd)
+      map.off('zoomstart', handleZoomStart)
       map.off('zoomend', handleZoomEnd)
       map.off('click', handleMapClick)
     }
-  }, [clusterGroupRef, map, spiderfyClosestVisibleCluster])
+  }, [clusterGroupRef, map, clearPendingTimer, spiderfyOnce])
 
-  // Re-spiderfy after visibleRecords updates settle at max zoom (layer add/remove unspiderfies in leaflet.markercluster)
+  // Spiderfy immediately once debounced visibleRecords updates commit at max zoom
   useEffect(() => {
     if (
       records.length > 0 &&
-      shouldAutoSpiderfyRef.current &&
+      pendingAutoSpiderfyRef.current &&
+      !isZoomAnimatingRef.current &&
       map.getZoom() >= map.getMaxZoom()
     ) {
-      spiderfyClosestVisibleCluster()
+      spiderfyOnce()
     }
-  }, [records, map, spiderfyClosestVisibleCluster])
+  }, [records, map, spiderfyOnce])
 
   return null
 }
