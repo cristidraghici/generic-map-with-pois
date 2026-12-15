@@ -116,6 +116,9 @@ const AutoSpiderfyOnMaxZoom = ({
     }
 
     const handleAnimationEnd = () => {
+      // leaflet.markercluster also fires 'animationend' after spiderfy/unspiderfy;
+      // only react to animations triggered by an actual zoom transition
+      if (!isZoomAnimatingRef.current) return
       isZoomAnimatingRef.current = false
 
       if (map.getZoom() >= map.getMaxZoom()) {
